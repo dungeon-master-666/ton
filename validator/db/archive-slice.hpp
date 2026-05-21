@@ -247,7 +247,7 @@ class ArchiveSlice : public td::actor::Actor {
   td::Result<PackageInfo *> choose_extra_package(const ConstBlockHandle &handle, bool force);
   td::Result<PackageInfo *> choose_package(const ConstBlockHandle &handle, bool force);
   td::Result<std::pair<PackageInfo *, td::uint64>> get_file_location(ConstBlockHandle handle, FileReference ref_id);
-  void add_package(BlockSeqno masterchain_seqno, std::optional<ShardIdFull> shard_or_extra, td::uint64 size,
+  bool add_package(BlockSeqno masterchain_seqno, std::optional<ShardIdFull> shard_or_extra, td::uint64 size,
                    td::uint32 version);
   void truncate_shard(BlockSeqno masterchain_seqno, ShardIdFull shard, td::uint32 cutoff_seqno, Package *pack);
   bool truncate_block(BlockSeqno masterchain_seqno, BlockIdExt block_id, td::uint32 cutoff_seqno, Package *pack);

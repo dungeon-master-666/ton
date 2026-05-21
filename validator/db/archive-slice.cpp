@@ -876,7 +876,9 @@ void ArchiveSlice::before_query() {
             seqno = archive_id_ + slice_size_ * i;
             shard_or_extra = ShardIdFull{masterchainId};
           }
-          add_package(seqno, shard_or_extra, len, ver);
+          if (!add_package(seqno, shard_or_extra, len, ver)) {
+            break;
+          }
         }
       } else {
         auto len = td::to_integer<td::uint64>(value);
@@ -1086,19 +1088,20 @@ td::Status ArchiveSlice::try_catch_up_with_primary_impl() {
           ver = td::to_integer<td::uint32>(value);
         }
         td::uint32 seqno;
-        ShardIdFull shard_prefix;
+        std::optional<ShardIdFull> shard_or_extra;
         if (shard_separated_) {
           R2 = kv_->get(PSTRING() << "info." << i, value);
           R2.ensure();
           CHECK(R2.move_as_ok() == td::KeyValue::GetStatus::Ok);
-          unsigned long long shard;
-          CHECK(sscanf(value.c_str(), "%u.%d:%016llx", &seqno, &shard_prefix.workchain, &shard) == 3);
-          shard_prefix.shard = shard;
+          TRY_RESULT(info, parse_package_info(std::move(value)));
+          std::tie(seqno, shard_or_extra) = std::move(info);
         } else {
           seqno = archive_id_ + slice_size_ * i;
-          shard_prefix = ShardIdFull{masterchainId};
+          shard_or_extra = ShardIdFull{masterchainId};
         }
-        add_package(seqno, shard_prefix, len, ver);
+        if (!add_package(seqno, shard_or_extra, len, ver)) {
+          break;
+        }
       }
     }
   }
@@ -1187,6 +1190,9 @@ td::Result<ArchiveSlice::PackageInfo *> ArchiveSlice::choose_package(BlockSeqno 
                                                                      std::optional<ShardIdFull> shard_or_extra,
                                                                      bool force) {
   if (temp_ || key_blocks_only_ || !sliced_mode_) {
+    if (packages_.empty()) {
+      return td::Status::Error(ErrorCode::notready, "archive package is not open yet");
+    }
     return packages_[0].get();
   }
   if (masterchain_seqno < archive_id_) {
@@ -1214,7 +1220,9 @@ td::Result<ArchiveSlice::PackageInfo *> ArchiveSlice::choose_package(BlockSeqno 
       kv_->set(PSTRING() << "info." << v, package_info_to_str(masterchain_seqno, shard_or_extra)).ensure();
     }
     commit_transaction_now();
-    add_package(masterchain_seqno, shard_or_extra, 0, default_package_version());
+    if (!add_package(masterchain_seqno, shard_or_extra, 0, default_package_version())) {
+      return td::Status::Error(ErrorCode::notready, "archive package is not open yet");
+    }
     return packages_[v].get();
   } else {
     return packages_[it->second].get();
@@ -1257,7 +1265,7 @@ td::Result<std::pair<ArchiveSlice::PackageInfo *, td::uint64>> ArchiveSlice::get
   return std::make_pair(p, offset);
 }
 
-void ArchiveSlice::add_package(td::uint32 seqno, std::optional<ShardIdFull> shard_or_extra, td::uint64 size,
+bool ArchiveSlice::add_package(td::uint32 seqno, std::optional<ShardIdFull> shard_or_extra, td::uint64 size,
                                td::uint32 version) {
   PackageId p_id{seqno, key_blocks_only_, temp_};
   std::string path_legacy = PSTRING() << db_root_ << p_id.path() << get_package_file_name(p_id, shard_or_extra, true);
@@ -1279,11 +1287,11 @@ void ArchiveSlice::add_package(td::uint32 seqno, std::optional<ShardIdFull> shar
   auto R = Package::open(path, mode_ != td::DbOpenMode::db_primary, mode_ == td::DbOpenMode::db_primary);
   if (R.is_error()) {
     if (mode_ == td::DbOpenMode::db_secondary) {
-      LOG(ERROR) << "failed to open/create archive '" << path << "': " << R.move_as_error();
+      LOG(WARNING) << "archive package is not ready yet '" << path << "': " << R.move_as_error();
     } else {
       LOG(FATAL) << "failed to open/create archive '" << path << "': " << R.move_as_error();
     }
-    return;
+    return false;
   }
   if (statistics_.pack_statistics) {
     statistics_.pack_statistics->record_open();
@@ -1293,7 +1301,7 @@ void ArchiveSlice::add_package(td::uint32 seqno, std::optional<ShardIdFull> shar
   if (finalized_) {
     packages_.push_back(std::make_unique<PackageInfo>(nullptr, td::actor::ActorOwn<PackageWriter>(), seqno,
                                                       shard_or_extra, path, idx, version));
-    return;
+    return true;
   }
   auto pack = std::make_shared<Package>(R.move_as_ok());
   if (version >= 1 && mode_ == td::DbOpenMode::db_primary) {
@@ -1303,6 +1311,7 @@ void ArchiveSlice::add_package(td::uint32 seqno, std::optional<ShardIdFull> shar
                                                        async_mode_, statistics_.pack_statistics);
   packages_.push_back(
       std::make_unique<PackageInfo>(std::move(pack), std::move(writer), seqno, shard_or_extra, path, idx, version));
+  return true;
 }
 
 namespace {
